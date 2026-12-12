@@ -1,236 +1,208 @@
-import os
-import uuid
-import requests
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, FileResponse
-from pydantic import BaseModel
+import asyncio, json, os, random, re, shutil, subprocess, tempfile, textwrap, threading, uuid
+
 import edge_tts
-import google.generativeai as genai
+import imageio_ffmpeg
+import requests
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
+from google import genai
+from google.genai import types
+from PIL import Image, ImageDraw, ImageFont
+from pydantic import BaseModel
 
 app = FastAPI()
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+OUT = os.path.join(tempfile.gettempdir(), "videos")
+os.makedirs(OUT, exist_ok=True)
+MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+JOBS = {}
+LOCK = threading.Lock()  # one render at a time, saves memory
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY")
-
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-
-class GlobalVideoRequest(BaseModel):
-    niche: str = "AI & Future Tech"
+class Req(BaseModel):
+    niche: str = "Gym Motivation"
     topic: str
-    target_country: str = "United States"
-    accent_voice: str = "en-US-ChristopherNeural"
+    voice: str = "en-US-ChristopherNeural"
 
-def fetch_pexels_videos(query: str):
-    if not PEXELS_API_KEY:
-        return []
-    headers = {"Authorization": PEXELS_API_KEY}
-    url = f"https://api.pexels.com/videos/search?query={query}&per_page=3&orientation=portrait"
+
+def run(*args):
+    p = subprocess.run([FFMPEG, "-y", "-loglevel", "error", *args], capture_output=True, text=True)
+    if p.returncode:
+        raise RuntimeError("FFmpeg: " + p.stderr[-400:])
+
+
+def duration(path):
+    err = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True).stderr
+    h, m, s = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err).groups()
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def write_script(req):
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    prompt = f"""Write an original 20-30 second vertical video script.
+Channel: {req.niche}. Topic: {req.topic}.
+Give one practical, specific insight, not generic quotes. No made-up facts.
+Return JSON: {{"title": str, "caption": str (with 5 hashtags),
+"scenes": [{{"line": str (max 14 words, spoken, no emojis),
+"search": str (2-3 words for stock video search)}}]}}
+Use 6 scenes. The first line is a strong hook."""
+    error = None
+    for model in MODELS:
+        try:
+            r = client.models.generate_content(
+                model=model, contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"))
+            return json.loads(r.text)
+        except Exception as e:
+            error = e
+    raise RuntimeError(f"Gemini: {error}")
+
+
+def fetch_clip(query, path, used):
+    for q in (query, "gym workout"):
+        r = requests.get("https://api.pexels.com/videos/search",
+                         headers={"Authorization": os.environ["PEXELS_API_KEY"]},
+                         params={"query": q, "orientation": "portrait", "per_page": 10}, timeout=20)
+        r.raise_for_status()
+        videos = [v for v in r.json().get("videos", []) if v["id"] not in used]
+        if videos:
+            break
+    else:
+        raise RuntimeError("No Pexels video found")
+    video = random.choice(videos)
+    used.add(video["id"])
+    files = sorted(video["video_files"], key=lambda f: f.get("height") or 0)
+    best = next((f for f in files if (f.get("height") or 0) >= 1280), files[-1])
+    with requests.get(best["link"], stream=True, timeout=60) as d:
+        d.raise_for_status()
+        with open(path, "wb") as out:
+            for chunk in d.iter_content(1 << 20):
+                out.write(chunk)
+
+
+def caption_png(text, path):
+    img = Image.new("RGBA", (720, 1280), (0, 0, 0, 0))
+    ImageDraw.Draw(img).multiline_text(
+        (360, 800), textwrap.fill(text.upper(), 20), font=ImageFont.load_default(size=52),
+        fill="white", stroke_width=5, stroke_fill="black", anchor="mm", align="center")
+    img.save(path)
+
+
+def make_video(job_id, req):
+    work = tempfile.mkdtemp()
+    job = JOBS[job_id]
     try:
-        res = requests.get(url, headers=headers)
-        if res.status_code == 200:
-            data = res.json()
-            videos = []
-            for video in data.get("videos", []):
-                files = video.get("video_files", [])
-                hd_file = next((f for f in files if f.get("quality") == "hd"), files[0] if files else None)
-                if hd_file:
-                    videos.append(hd_file["link"])
-            return videos
+        with LOCK:
+            job["status"] = "Writing script..."
+            data = write_script(req)
+            scenes, parts, used = data["scenes"], [], set()
+            for i, s in enumerate(scenes):
+                job["status"] = f"Making scene {i + 1}/{len(scenes)}..."
+                voice, clip, png, part = (os.path.join(work, f"{i}{x}")
+                                          for x in (".mp3", "_in.mp4", ".png", ".mp4"))
+                asyncio.run(edge_tts.Communicate(s["line"], req.voice, rate="+5%").save(voice))
+                fetch_clip(s["search"], clip, used)
+                caption_png(s["line"], png)
+                run("-stream_loop", "-1", "-i", clip, "-i", voice, "-i", png,
+                    "-filter_complex",
+                    "[0:v]scale=720:1280:force_original_aspect_ratio=increase,"
+                    "crop=720:1280,fps=30,setsar=1[bg];[bg][2:v]overlay,format=yuv420p[v]",
+                    "-map", "[v]", "-map", "1:a", "-af", "apad", "-t", str(duration(voice)),
+                    "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", part)
+                os.remove(clip)
+                parts.append(part)
+
+            job["status"] = "Joining..."
+            listing = os.path.join(work, "list.txt")
+            with open(listing, "w") as f:
+                f.writelines(f"file '{p}'\n" for p in parts)
+            joined = os.path.join(work, "joined.mp4")
+            run("-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", joined)
+
+            final = os.path.join(OUT, f"{job_id}.mp4")
+            if os.path.exists("music.mp3"):  # optional royalty-free music
+                run("-i", joined, "-stream_loop", "-1", "-i", "music.mp3", "-filter_complex",
+                    "[1:a]volume=0.12[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+                    "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", final)
+            else:
+                shutil.move(joined, final)
+            job.update(status="done", url=f"/video/{job_id}",
+                       text=f"{data['title']}\n\n{data['caption']}")
     except Exception as e:
-        print("Pexels Error:", e)
-    return []
+        print("ERROR:", repr(e))
+        job.update(status="error", text=str(e))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
-@app.get("/health")
-async def health_check():
-    return {"status": "ok"}
-
-@app.get("/", response_class=HTMLResponse)
-async def read_root():
-    return """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Global Shorts Engine $</title>
-        <style>
-            body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #0d0f12; color: #e0e6ed; padding: 20px; max-width: 700px; margin: auto; }
-            h1 { color: #00e676; text-align: center; font-size: 28px; }
-            p.subtitle { text-align: center; color: #8b949e; margin-top: -10px; font-size: 14px; }
-            .card { background: #161b22; padding: 20px; border-radius: 12px; border: 1px solid #30363d; box-shadow: 0 4px 12px rgba(0,0,0,0.5); }
-            label { display: block; margin-top: 15px; font-weight: 600; color: #58a6ff; }
-            input, select, button { width: 100%; padding: 12px; margin-top: 6px; border-radius: 8px; border: 1px solid #30363d; box-sizing: border-box; font-size: 15px; }
-            input, select { background: #0d1117; color: #c9d1d9; }
-            button { background: linear-gradient(135deg, #00e676, #00b0ff); color: #000; font-weight: bold; cursor: pointer; margin-top: 25px; font-size: 16px; border: none; transition: 0.3s; }
-            button:hover { opacity: 0.9; }
-            #output { margin-top: 20px; background: #0d1117; padding: 18px; border-radius: 8px; white-space: pre-wrap; word-wrap: break-word; border: 1px solid #30363d; font-family: monospace; }
-            audio, video { width: 100%; margin-top: 15px; border-radius: 8px; }
-            .video-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 15px; }
-        </style>
-    </head>
-    <body>
-        <h1>🌐 Global Faceless Video Engine</h1>
-        <p class="subtitle">Generate High-CPM Dollar Shorts for US / Worldwide Audience</p>
-
-        <div class="card">
-            <label>High-CPM Category (विषय प्रकार)</label>
-            <select id="niche">
-                <option>AI & Future Tech</option>
-                <option>Dark Psychology & Mysteries</option>
-                <option>True Crime Stories</option>
-                <option>Finance & Wealth Mindset</option>
-                <option>Space & Universe Secrets</option>
-            </select>
-            
-            <label>Video Concept / Topic (मूळ विषय)</label>
-            <input type="text" id="topic" placeholder="e.g. What happens if Earth stops spinning for 5 seconds?">
-            
-            <label>Target Audience (लक्ष्य देश)</label>
-            <select id="target_country">
-                <option>United States (High CPM $)</option>
-                <option>United Kingdom</option>
-                <option>Canada / Australia</option>
-                <option>Worldwide / Global</option>
-            </select>
-
-            <label>AI Voice Accent (परदेशी आवाज)</label>
-            <select id="accent_voice">
-                <option value="en-US-ChristopherNeural">US Male (Deep & Engaging)</option>
-                <option value="en-US-AvaNeural">US Female (Clear & Viral)</option>
-                <option value="en-GB-RyanNeural">UK Male (Narrative British)</option>
-                <option value="en-GB-SoniaNeural">UK Female (Sophisticated British)</option>
-            </select>
-
-            <button onclick="generateGlobalContent()">⚡ Generate Complete Video Assets</button>
-        </div>
-
-        <div id="output">तुम्हाला पटकन स्क्रिप्ट, व्हॉईस आणि बॅकग्राउंड व्हिडिओ क्लिप्स मिळतील...</div>
-        <audio id="audioPlayer" controls style="display:none;"></audio>
-        <div id="videoContainer" class="video-grid"></div>
-
-        <script>
-            async function generateGlobalContent() {
-                const outputDiv = document.getElementById('output');
-                const audioPlayer = document.getElementById('audioPlayer');
-                const videoContainer = document.getElementById('videoContainer');
-                
-                outputDiv.innerText = '🚀 Generating Script, US Voiceover & Fetching HD Background Videos... Please wait 10-15 seconds...';
-                audioPlayer.style.display = 'none';
-                videoContainer.innerHTML = '';
-                
-                const body = {
-                    niche: document.getElementById('niche').value,
-                    topic: document.getElementById('topic').value,
-                    target_country: document.getElementById('target_country').value,
-                    accent_voice: document.getElementById('accent_voice').value
-                };
-
-                try {
-                    const res = await fetch('/api/generate', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(body)
-                    });
-                    const data = await res.json();
-                    
-                    if (data.data) {
-                        outputDiv.innerText = data.data;
-                        if (data.audio_url) {
-                            audioPlayer.src = data.audio_url;
-                            audioPlayer.style.display = 'block';
-                        }
-                        if (data.video_urls && data.video_urls.length > 0) {
-                            data.video_urls.forEach(url => {
-                                const v = document.createElement('video');
-                                v.src = url;
-                                v.controls = true;
-                                videoContainer.appendChild(v);
-                            });
-                        }
-                    } else {
-                        outputDiv.innerText = 'Error: ' + (data.detail || JSON.stringify(data));
-                    }
-                } catch (e) {
-                    outputDiv.innerText = 'Generation failed: ' + e;
-                }
-            }
-        </script>
-    </body>
-    </html>
-    """
 
 @app.post("/api/generate")
-async def generate_script(request: GlobalVideoRequest):
-    if not GEMINI_API_KEY:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY missing in Render settings.")
+def generate(req: Req, tasks: BackgroundTasks):
+    missing = [k for k in ("GEMINI_API_KEY", "PEXELS_API_KEY") if not os.environ.get(k)]
+    if missing:
+        raise HTTPException(500, f"Missing in Render Environment: {', '.join(missing)}")
+    job_id = uuid.uuid4().hex[:10]
+    JOBS[job_id] = {"status": "Waiting..."}
+    tasks.add_task(make_video, job_id, req)
+    return {"id": job_id}
 
-    # २०२६ मध्ये सक्रिय असणारे नवीन मॉडेल्स
-    models_to_try = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash-latest']
-    response = None
-    last_error = None
 
-    prompt = f"""
-    You are an expert viral content strategist targeting a worldwide high-CPM audience ({request.target_country}).
-    Create a high-retention video package for Youtube Shorts and Instagram Reels.
-    
-    Category: {request.niche}
-    Topic: {request.topic}
-    Target Region: {request.target_country}
-    
-    Rules:
-    1. Language must be Fluent, Native English tailored for {request.target_country}.
-    2. First 3 seconds MUST have a strong viral HOOK.
-    3. Simple words, high suspense, fast pace.
+@app.get("/api/status/{job_id}")
+def status(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Job lost (server restarted). Try again.")
+    return JOBS[job_id]
 
-    Format Output cleanly:
-    🔥 [VIRAL HOOK] (0-3 sec text)
-    📖 [NARRATION SCRIPT] (For voiceover - word-for-word)
-    🎬 [STOCK FOOTAGE PROMPTS] (3 detailed prompts)
-    📌 [HIGH-CPM TITLE & HASHTAGS] (Top 5 trending hashtags in USA)
-    ⏰ [BEST POSTING TIME] (In US Eastern Time / UK Time)
-    """
 
-    for m_name in models_to_try:
-        try:
-            model = genai.GenerativeModel(m_name)
-            response = model.generate_content(prompt)
-            if response and response.text:
-                break
-        except Exception as e:
-            last_error = e
+@app.get("/video/{job_id}")
+def video(job_id: str):
+    path = os.path.join(OUT, f"{job_id}.mp4")
+    if job_id not in JOBS or not os.path.exists(path):
+        raise HTTPException(404, "Video not found")
+    return FileResponse(path, media_type="video/mp4", filename=f"{job_id}.mp4")
 
-    if not response or not response.text:
-        raise HTTPException(status_code=500, detail=f"Gemini API Error: {str(last_error)}")
 
-    script_text = response.text
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
-    # Voiceover Generation
-    audio_filename = f"global_voice_{uuid.uuid4().hex[:8]}.mp3"
-    communicate = edge_tts.Communicate(script_text[:1200], request.accent_voice)
-    await communicate.save(audio_filename)
 
-    # Background Videos Fetch (Pexels)
-    video_links = fetch_pexels_videos(request.topic)
-
-    return {
-        "status": "success", 
-        "data": script_text,
-        "audio_url": f"/audio/{audio_filename}",
-        "video_urls": video_links
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """<!DOCTYPE html><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScriptForge AI</title>
+<style>body{font-family:sans-serif;background:#0d1117;color:#e6edf3;max-width:500px;margin:auto;padding:16px}
+input,select,button,video{width:100%;box-sizing:border-box;padding:12px;margin-top:10px;border-radius:8px;font-size:16px}
+button{background:#00e676;border:0;font-weight:bold}a{color:#58a6ff}pre{white-space:pre-wrap}</style>
+<h2>ScriptForge AI</h2>
+<select id="niche"><option>Gym Motivation</option><option>Amazing Facts</option></select>
+<input id="topic" placeholder="Topic: why beginners quit the gym">
+<select id="voice"><option value="en-US-ChristopherNeural">US Male</option>
+<option value="en-US-AvaNeural">US Female</option><option value="en-GB-RyanNeural">UK Male</option></select>
+<button id="btn" onclick="go()">Make Video</button><pre id="out"></pre><div id="result"></div>
+<script>
+const $ = id => document.getElementById(id);
+async function go(){
+  if(!$('topic').value.trim()) return $('out').textContent='Enter a topic';
+  $('btn').disabled=true; $('result').innerHTML='';
+  try{
+    let r=await fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({niche:$('niche').value,topic:$('topic').value,voice:$('voice').value})});
+    let d=await r.json(); if(!r.ok) throw d.detail;
+    while(true){
+      await new Promise(ok=>setTimeout(ok,4000));
+      let s=await fetch('/api/status/'+d.id), j=await s.json();
+      if(!s.ok) throw j.detail;
+      if(j.status==='error') throw j.text;
+      $('out').textContent=j.status;
+      if(j.status==='done'){
+        $('out').textContent=j.text;
+        $('result').innerHTML=`<video controls playsinline src="${j.url}"></video><a href="${j.url}" download>Download video</a>`;
+        break;
+      }
     }
-
-@app.get("/audio/{filename}")
-async def get_audio(filename: str):
-    if os.path.exists(filename):
-        return FileResponse(filename, media_type="audio/mpeg")
-    raise HTTPException(status_code=404, detail="Audio file not found")
+  }catch(e){ $('out').textContent='Error: '+e; }
+  $('btn').disabled=false;
+}
+</script>"""
