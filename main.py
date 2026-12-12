@@ -1,9 +1,9 @@
-import asyncio, json, os, random, re, shutil, subprocess, tempfile, textwrap, threading, uuid
+import asyncio, json, os, random, re, shutil, subprocess, tempfile, textwrap, threading, uuid, wave
 
 import edge_tts
 import imageio_ffmpeg
 import requests
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from google import genai
 from google.genai import types
@@ -42,6 +42,9 @@ def write_script(req):
     prompt = f"""Write an original 20-30 second vertical video script.
 Channel: {req.niche}. Topic: {req.topic}.
 Give one practical, specific insight, not generic quotes. No made-up facts.
+Sound like an intense, emotional gym coach talking to one person: short punchy
+sentences, "you", a bold hook, building energy, a strong call to action at the end.
+Every search must describe real people training (e.g. "man lifting barbell").
 Return JSON: {{"title": str, "caption": str (with 5 hashtags),
 "scenes": [{{"line": str (max 14 words, spoken, no emojis),
 "search": str (2-3 words for stock video search)}}]}}
@@ -58,11 +61,39 @@ Use 6 scenes. The first line is a strong hook."""
     raise RuntimeError(f"Gemini: {error}")
 
 
+def gemini_voice(text, name, path):
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    error = None
+    for model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
+        try:
+            r = client.models.generate_content(
+                model=model, contents=text,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=name)))))
+            audio = r.candidates[0].content.parts[0].inline_data.data
+            if audio[:4] == b"RIFF":
+                with open(path, "wb") as f:
+                    f.write(audio)
+            else:  # raw 24 kHz mono PCM
+                with wave.open(path, "wb") as f:
+                    f.setnchannels(1)
+                    f.setsampwidth(2)
+                    f.setframerate(24000)
+                    f.writeframes(audio)
+            return path
+        except Exception as e:
+            print("TTS ERROR:", model, repr(e))
+            error = e
+    raise RuntimeError(f"Gemini voice: {error}")
+
+
 def fetch_clip(query, path, used):
     for q in (query, "gym workout"):
         r = requests.get("https://pixabay.com/api/videos/",
                          params={"key": os.environ["PIXABAY_API_KEY"], "q": q[:100],
-                                 "per_page": 20, "safesearch": "true"}, timeout=20)
+                                 "per_page": 20, "safesearch": "true", "video_type": "film"}, timeout=20)
         if not r.ok:  # do not put the URL (it holds the key) in the error
             raise RuntimeError(f"Pixabay error {r.status_code}: check PIXABAY_API_KEY")
         videos = [v for v in r.json().get("hits", []) if v["id"] not in used]
@@ -85,24 +116,42 @@ def fetch_clip(query, path, used):
 def caption_png(text, path):
     img = Image.new("RGBA", (720, 1280), (0, 0, 0, 0))
     ImageDraw.Draw(img).multiline_text(
-        (360, 800), textwrap.fill(text.upper(), 20), font=ImageFont.load_default(size=52),
-        fill="white", stroke_width=5, stroke_fill="black", anchor="mm", align="center")
+        (360, 800), textwrap.fill(text.upper(), 17), font=ImageFont.load_default(size=62),
+        fill="#FFE600", stroke_width=7, stroke_fill="black", anchor="mm", align="center")
     img.save(path)
 
 
-def make_video(job_id, req):
-    work = tempfile.mkdtemp()
+def make_video(job_id, req, data, work, own, music):
     job = JOBS[job_id]
     try:
         with LOCK:
-            job["status"] = "Writing script..."
-            data = write_script(req)
             scenes, parts, used = data["scenes"], [], set()
+            note, voice_name = "", req.voice
+            if not own and voice_name.startswith("gemini:"):
+                job["status"] = "Creating voice..."
+                try:
+                    own = gemini_voice("\n".join(x["line"] for x in scenes),
+                                       voice_name[7:], os.path.join(work, "ai.wav"))
+                except Exception as e:
+                    voice_name = "en-US-AndrewNeural"
+                    note = f"\n\nNote: Gemini voice failed, used backup voice. {str(e)[:200]}"
+            if own:
+                clean = os.path.join(work, "own.wav")
+                run("-i", own, "-vn", "-af", "highpass=f=80,loudnorm=I=-14:TP=-1.5",
+                    "-ar", "44100", clean)
+                total, start = duration(clean), 0.0
+                letters = sum(len(s["line"]) for s in scenes)
             for i, s in enumerate(scenes):
                 job["status"] = f"Making scene {i + 1}/{len(scenes)}..."
                 voice, clip, png, part = (os.path.join(work, f"{i}{x}")
                                           for x in (".mp3", "_in.mp4", ".png", ".mp4"))
-                asyncio.run(edge_tts.Communicate(s["line"], req.voice, rate="+5%").save(voice))
+                if own:
+                    voice = os.path.join(work, f"{i}.wav")
+                    length = total * len(s["line"]) / letters
+                    run("-ss", str(start), "-t", str(length), "-i", clean, voice)
+                    start += length
+                else:
+                    asyncio.run(edge_tts.Communicate(s["line"], voice_name, rate="+5%").save(voice))
                 fetch_clip(s["search"], clip, used)
                 caption_png(s["line"], png)
                 run("-stream_loop", "-1", "-i", clip, "-i", voice, "-i", png,
@@ -123,14 +172,14 @@ def make_video(job_id, req):
             run("-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", joined)
 
             final = os.path.join(OUT, f"{job_id}.mp4")
-            if os.path.exists("music.mp3"):  # optional royalty-free music
-                run("-i", joined, "-stream_loop", "-1", "-i", "music.mp3", "-filter_complex",
-                    "[1:a]volume=0.12[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+            if music:
+                run("-i", joined, "-stream_loop", "-1", "-i", music, "-filter_complex",
+                    "[1:a]volume=0.18[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
                     "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", final)
             else:
                 shutil.move(joined, final)
             job.update(status="done", url=f"/video/{job_id}",
-                       text=f"{data['title']}\n\n{data['caption']}")
+                       text=f"{data['title']}\n\n{data['caption']}{note}")
     except Exception as e:
         print("ERROR:", repr(e))
         job.update(status="error", text=str(e))
@@ -138,14 +187,39 @@ def make_video(job_id, req):
         shutil.rmtree(work, ignore_errors=True)
 
 
-@app.post("/api/generate")
-def generate(req: Req, tasks: BackgroundTasks):
+def check_keys():
     missing = [k for k in ("GEMINI_API_KEY", "PIXABAY_API_KEY") if not os.environ.get(k)]
     if missing:
         raise HTTPException(500, f"Missing in Render Environment: {', '.join(missing)}")
+
+
+@app.post("/api/script")
+def script(req: Req):
+    check_keys()
+    try:
+        return write_script(req)
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+
+@app.post("/api/render")
+def render(tasks: BackgroundTasks, data: str = Form(...), voice: str = Form(...),
+           own: UploadFile = File(None), music: UploadFile = File(None)):
+    check_keys()
     job_id = uuid.uuid4().hex[:10]
+    work = tempfile.mkdtemp()
+
+    def save(upload, name):
+        if not upload or not upload.filename:
+            return None
+        path = os.path.join(work, name)
+        with open(path, "wb") as f:
+            shutil.copyfileobj(upload.file, f)
+        return path
+
     JOBS[job_id] = {"status": "Waiting..."}
-    tasks.add_task(make_video, job_id, req)
+    tasks.add_task(make_video, job_id, Req(topic="-", voice=voice), json.loads(data),
+                   work, save(own, "own_in"), save(music, "music_in"))
     return {"id": job_id}
 
 
@@ -175,22 +249,49 @@ def home():
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ScriptForge AI</title>
 <style>body{font-family:sans-serif;background:#0d1117;color:#e6edf3;max-width:500px;margin:auto;padding:16px}
-input,select,button,video{width:100%;box-sizing:border-box;padding:12px;margin-top:10px;border-radius:8px;font-size:16px}
+input,select,button,video,textarea{width:100%;box-sizing:border-box;padding:12px;margin-top:10px;border-radius:8px;font-size:16px}
 button{background:#00e676;border:0;font-weight:bold}a{color:#58a6ff}pre{white-space:pre-wrap}</style>
 <h2>ScriptForge AI</h2>
 <select id="niche"><option>Gym Motivation</option><option>Amazing Facts</option></select>
 <input id="topic" placeholder="Topic: why beginners quit the gym">
-<select id="voice"><option value="en-US-ChristopherNeural">US Male</option>
+<button id="b1" onclick="draft()">1. Write Script</button>
+<p>Edit lines (one line = one scene):</p>
+<textarea id="lines" rows="10"></textarea>
+<select id="voice"><option value="gemini:Charon">Natural Coach (Gemini)</option>
+<option value="gemini:Fenrir">Energetic (Gemini)</option>
+<option value="gemini:Orus">Strong (Gemini)</option><option value="en-US-AndrewNeural">US Male (natural)</option>
+<option value="en-US-BrianNeural">US Male (casual)</option>
+<option value="en-US-ChristopherNeural">US Male (deep)</option>
 <option value="en-US-AvaNeural">US Female</option><option value="en-GB-RyanNeural">UK Male</option></select>
-<button id="btn" onclick="go()">Make Video</button><pre id="out"></pre><div id="result"></div>
+<p>My own voice (optional): record the lines, then choose the file</p>
+<input type="file" id="own" accept="audio/*">
+<p>Music (optional, royalty-free)</p><input type="file" id="music" accept="audio/*">
+<button id="btn" onclick="go()">2. Make Video</button><pre id="out"></pre><div id="result"></div>
 <script>
 const $ = id => document.getElementById(id);
-async function go(){
+let data;
+async function draft(){
   if(!$('topic').value.trim()) return $('out').textContent='Enter a topic';
+  $('b1').disabled=true; $('out').textContent='Writing script...';
+  try{
+    let r=await fetch('/api/script',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({niche:$('niche').value,topic:$('topic').value})});
+    let d=await r.json(); if(!r.ok) throw d.detail;
+    data=d; $('lines').value=d.scenes.map(s=>s.line).join('\\n'); $('out').textContent='Script ready';
+  }catch(e){ $('out').textContent='Error: '+e; }
+  $('b1').disabled=false;
+}
+async function go(){
+  let lines=$('lines').value.split('\\n').map(x=>x.trim()).filter(x=>x);
+  if(!data||!lines.length) return $('out').textContent='First press Write Script';
   $('btn').disabled=true; $('result').innerHTML='';
   try{
-    let r=await fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({niche:$('niche').value,topic:$('topic').value,voice:$('voice').value})});
+    let f=new FormData();
+    f.append('data',JSON.stringify({...data,scenes:lines.map((line,i)=>
+      ({line,search:(data.scenes[i]||data.scenes[0]).search}))}));
+    f.append('voice',$('voice').value);
+    for(const k of ['own','music']) if($(k).files[0]) f.append(k,$(k).files[0]);
+    let r=await fetch('/api/render',{method:'POST',body:f});
     let d=await r.json(); if(!r.ok) throw d.detail;
     while(true){
       await new Promise(ok=>setTimeout(ok,4000));
