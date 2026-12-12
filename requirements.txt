@@ -1,5 +1,8 @@
 fastapi
 uvicorn
-google-generativeai
-edge-tts
 requests
+pydantic
+edge-tts
+google-genai
+imageio-ffmpeg
+pillow>=10.1
