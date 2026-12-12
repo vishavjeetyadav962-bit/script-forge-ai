@@ -60,21 +60,23 @@ Use 6 scenes. The first line is a strong hook."""
 
 def fetch_clip(query, path, used):
     for q in (query, "gym workout"):
-        r = requests.get("https://api.pexels.com/videos/search",
-                         headers={"Authorization": os.environ["PEXELS_API_KEY"]},
-                         params={"query": q, "orientation": "portrait", "per_page": 10}, timeout=20)
-        r.raise_for_status()
-        videos = [v for v in r.json().get("videos", []) if v["id"] not in used]
+        r = requests.get("https://pixabay.com/api/videos/",
+                         params={"key": os.environ["PIXABAY_API_KEY"], "q": q[:100],
+                                 "per_page": 20, "safesearch": "true"}, timeout=20)
+        if not r.ok:  # do not put the URL (it holds the key) in the error
+            raise RuntimeError(f"Pixabay error {r.status_code}: check PIXABAY_API_KEY")
+        videos = [v for v in r.json().get("hits", []) if v["id"] not in used]
         if videos:
             break
     else:
-        raise RuntimeError("No Pexels video found")
+        raise RuntimeError("No Pixabay video found")
     video = random.choice(videos)
     used.add(video["id"])
-    files = sorted(video["video_files"], key=lambda f: f.get("height") or 0)
-    best = next((f for f in files if (f.get("height") or 0) >= 1280), files[-1])
-    with requests.get(best["link"], stream=True, timeout=60) as d:
-        d.raise_for_status()
+    sizes = video["videos"]
+    best = next(sizes[k] for k in ("medium", "small", "tiny") if sizes.get(k, {}).get("url"))
+    with requests.get(best["url"], stream=True, timeout=60) as d:
+        if not d.ok:
+            raise RuntimeError(f"Video download failed: {d.status_code}")
         with open(path, "wb") as out:
             for chunk in d.iter_content(1 << 20):
                 out.write(chunk)
@@ -138,7 +140,7 @@ def make_video(job_id, req):
 
 @app.post("/api/generate")
 def generate(req: Req, tasks: BackgroundTasks):
-    missing = [k for k in ("GEMINI_API_KEY", "PEXELS_API_KEY") if not os.environ.get(k)]
+    missing = [k for k in ("GEMINI_API_KEY", "PIXABAY_API_KEY") if not os.environ.get(k)]
     if missing:
         raise HTTPException(500, f"Missing in Render Environment: {', '.join(missing)}")
     job_id = uuid.uuid4().hex[:10]
