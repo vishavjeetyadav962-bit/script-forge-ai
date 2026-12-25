@@ -1,4 +1,5 @@
 import asyncio, json, os, random, re, shutil, subprocess, tempfile, textwrap, threading, uuid, wave
+from concurrent.futures import ThreadPoolExecutor
 
 import edge_tts
 import imageio_ffmpeg
@@ -141,6 +142,14 @@ def make_video(job_id, req, data, work, own, music):
                     "-ar", "44100", clean)
                 total, start = duration(clean), 0.0
                 letters = sum(len(s["line"]) for s in scenes)
+
+            # Download all scene clips in parallel (faster than one by one)
+            job["status"] = "Downloading clips..."
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                list(ex.map(
+                    lambda a: fetch_clip(a[1]["search"], os.path.join(work, f"{a[0]}_in.mp4"), used),
+                    enumerate(scenes)))
+
             for i, s in enumerate(scenes):
                 job["status"] = f"Making scene {i + 1}/{len(scenes)}..."
                 voice, clip, png, part = (os.path.join(work, f"{i}{x}")
@@ -152,7 +161,6 @@ def make_video(job_id, req, data, work, own, music):
                     start += length
                 else:
                     asyncio.run(edge_tts.Communicate(s["line"], voice_name, rate="+5%").save(voice))
-                fetch_clip(s["search"], clip, used)
                 caption_png(s["line"], png)
                 run("-stream_loop", "-1", "-i", clip, "-i", voice, "-i", png,
                     "-filter_complex",
