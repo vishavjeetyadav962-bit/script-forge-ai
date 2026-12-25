@@ -7,3 +7,4 @@ google-genai
 imageio-ffmpeg
 pillow>=10.1
 python-multipart
+gTTS
